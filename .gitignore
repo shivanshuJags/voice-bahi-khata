@@ -6,3 +6,4 @@ cert.pem
 key.pem
 *.pptx
 *.pdf
+tests/last_run.md

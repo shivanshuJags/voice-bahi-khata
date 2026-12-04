@@ -128,7 +128,8 @@ TOOLS = {
     "create_customer": lambda a: khata.create_customer(a.get("name", ""), a.get("note", ""),
                                                        bool(a.get("user_confirmed")), a.get("lang", "hi")),
     "list_khatas": lambda a: khata.list_khatas(a.get("only_due", True) is not False),
-    "end_session": lambda a: {"status": "ending", "hint": "Say nothing more; the session closes now."},
+    "end_session": lambda a: {"status": "ending",
+                               "hint": "Now say a one-line goodbye in the person's language; the session closes after it."},
     "get_customer_account": lambda a: khata.get_customer_account(a.get("customer") or a.get("customer_id", "")),
     "check_stock": lambda a: khata.check_stock(a.get("item", "")),
     "prepare_entry": lambda a: khata.prepare_entry(a.get("customer") or a.get("customer_id", ""), a.get("kind", ""),
@@ -192,6 +193,9 @@ class LiveBridge:
         self.user_buf = ""
         self.agent_buf = ""
         self.last_user_wall = 0.0  # wall clock of the person's latest speech or tap
+        self.turn_draft_customer = ""  # customer of the draft prepared since the person last spoke
+        self.end_requested_at = 0.0
+        self.end_spoke = False
         self.end_after_turn = False
         # Repeat filter: a model turn that starts without new user input is held briefly and muted if it
         # restates what was already said since the person last spoke (Live models can re-answer after each
@@ -238,6 +242,7 @@ class LiveBridge:
     async def send_user_text(self, text: str) -> None:
         """Text the person typed or tapped on the phone; counts as their reply."""
         self.last_user_wall = time.time()
+        self.turn_draft_customer = ""
         self.waiting_since = time.perf_counter()
         self.last_user_said = text
         self.said_since_user = []
@@ -297,6 +302,15 @@ class LiveBridge:
             if created is not None and self.last_user_wall <= created:
                 return {"status": "blocked", "error": "no_user_reply_since_draft",
                         "hint": "The person has not answered your read-back yet. Stop talking and wait for their yes."}
+        if name == "prepare_entry":
+            # One customer per read-back: a second customer's draft in the same answer would be confirmed by a
+            # single "haan" without being read back properly.
+            cust = str(args.get("customer") or args.get("customer_id") or "").strip().lower()
+            if self.turn_draft_customer and cust and cust != self.turn_draft_customer:
+                return {"status": "one_at_a_time", "error": "finish_current_draft_first",
+                        "hint": f"Read back only the draft for {self.turn_draft_customer} now and wait for the "
+                                f"person's answer. After it is committed or dropped, call prepare_entry for "
+                                f"{args.get('customer') or args.get('customer_id')} and read that back separately."}
         return None
 
     async def run(self) -> None:
@@ -356,6 +370,7 @@ class LiveBridge:
                     self.flush_transcripts()
                 self.user_buf += sc.input_transcription.text
                 self.last_user_wall = time.time()
+                self.turn_draft_customer = ""
                 self.said_since_user = []
                 self.waiting_since = now
                 self.last_user_said = self.user_buf
@@ -381,6 +396,8 @@ class LiveBridge:
                             "server_ms": round((now - ref) * 1000) if ref else None,
                             "server_ref": label, "tool_ms": round(self.tool_ms_this_turn)})
                     await self.conn.bytes(data)
+                    if self.end_after_turn:
+                        self.end_spoke = True
             if sc.output_transcription and sc.output_transcription.text:
                 text = sc.output_transcription.text
                 self._start_turn()
@@ -398,7 +415,8 @@ class LiveBridge:
                 self.turn_mode, self.turn_text = None, ""
                 self.flush_transcripts()
                 self.turn_audio_started = False
-                if self.end_after_turn:
+                # Close after the goodbye has been spoken (or if the model stays silent for a few seconds).
+                if self.end_after_turn and (self.end_spoke or time.time() - self.end_requested_at > 6):
                     await self.conn.json({"type": "ended_by_voice"})
                     await self.stop()
                 await self.conn.json({"type": "turn_complete"})
@@ -413,8 +431,13 @@ class LiveBridge:
                     khata.log_action("agent", fc.name, args, "blocked", _summary(blocked), 0.0)
                 else:
                     result, ms = run_tool(fc.name, args)
+                if fc.name == "prepare_entry" and result.get("status") in ("draft_ready", "needs_clarification"):
+                    self.turn_draft_customer = str(args.get("customer") or args.get("customer_id") or "").strip().lower()
                 if fc.name == "end_session":
                     self.end_after_turn = True
+                    self.end_requested_at = time.time()
+                    self.end_spoke = False
+                    asyncio.create_task(self._end_fallback())
                 self.tool_ms_this_turn += ms
                 await self.conn.json({"type": "tool", "name": fc.name, "args": args, "result": result, "ms": round(ms, 1)})
                 responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response={"result": result}))
@@ -430,6 +453,13 @@ class LiveBridge:
                                   "last": msg.usage_metadata.total_token_count})
         if msg.go_away:
             await self.conn.json({"type": "status", "status": "go_away", "error": "Server will close the session soon"})
+
+    async def _end_fallback(self) -> None:
+        """Close even if the model never finishes its goodbye turn."""
+        await asyncio.sleep(10)
+        if not self.closed:
+            await self.conn.json({"type": "ended_by_voice"})
+            await self.stop()
 
     async def stop(self) -> None:
         self.closed = True
