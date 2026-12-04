@@ -1,0 +1,3 @@
+google-genai>=1.50
+fastapi>=0.110
+uvicorn[standard]>=0.29

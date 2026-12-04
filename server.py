@@ -1,0 +1,624 @@
+"""Voice Bahi-Khata server: browser <-> FastAPI WebSocket <-> Gemini Live API relay.
+
+Browser sends 16 kHz PCM16 mic audio (binary frames) and JSON control messages.
+Server streams back 24 kHz PCM16 model audio (binary) and JSON events
+(transcripts, interruptions, latency, usage, shop state).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import hmac
+import json
+import re
+import os
+import time
+import traceback
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+ROOT = Path(__file__).parent
+
+
+def _load_env() -> None:
+    env = ROOT / ".env"
+    if env.exists():
+        for line in env.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_env()
+
+from google import genai  # noqa: E402
+from google.genai import types  # noqa: E402
+
+from agent import FUNCTION_DECLARATIONS, SYSTEM_PROMPT  # noqa: E402
+from db import Khata  # noqa: E402
+
+USE_VERTEX = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true", "yes")
+MODEL = os.environ.get("LIVE_MODEL") or (
+    "gemini-live-2.5-flash-native-audio" if USE_VERTEX else "gemini-2.5-flash-native-audio-preview-12-2025")
+VOICE = os.environ.get("LIVE_VOICE", "Kore")
+# Public deployments: an access code protects the Gemini key; limits bound cost.
+ACCESS_CODE = os.environ.get("ACCESS_CODE", "")
+MAX_LIVE_SESSIONS = int(os.environ.get("MAX_LIVE_SESSIONS", "3"))
+MAX_SESSION_S = int(os.environ.get("MAX_SESSION_SECONDS", "600"))
+
+
+def code_ok(value: str | None) -> bool:
+    return not ACCESS_CODE or hmac.compare_digest((value or "").encode(), ACCESS_CODE.encode())
+
+
+def require_code(request: Request) -> None:
+    if not code_ok(request.headers.get("x-access-code")):
+        raise HTTPException(status_code=403, detail="access code required")
+
+khata = Khata()
+app = FastAPI(title="Voice Bahi-Khata")
+app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+
+
+class Conn:
+    """A browser socket with serialized sends (several tasks write to it)."""
+
+    def __init__(self, ws: WebSocket):
+        self.ws = ws
+        self.lock = asyncio.Lock()
+        self.open = True
+
+    async def json(self, msg: dict) -> None:
+        if not self.open:
+            return
+        try:
+            async with self.lock:
+                await self.ws.send_text(json.dumps(msg, ensure_ascii=False))
+        except Exception:
+            self.open = False
+
+    async def bytes(self, data: bytes) -> None:
+        if not self.open:
+            return
+        try:
+            async with self.lock:
+                await self.ws.send_bytes(data)
+        except Exception:
+            self.open = False
+
+
+class Hub:
+    def __init__(self):
+        self.clients: set[Conn] = set()
+        self.bridges: set["LiveBridge"] = set()
+
+    async def push_state(self) -> None:
+        state = khata.state()
+        await asyncio.gather(*(c.json({"type": "state", "state": state}) for c in list(self.clients)))
+
+
+hub = Hub()
+
+
+def _summary(result: dict) -> str:
+    s = result.get("status", "")
+    for key in ("error", "draft_id", "entry_id", "approval_id", "escalation_id"):
+        if result.get(key):
+            s += f" {result[key]}"
+    if result.get("total") is not None:
+        s += f" total Rs {result['total']}"
+    if result.get("new_balance") is not None:
+        s += f" balance Rs {result['new_balance']}"
+    if result.get("issues"):
+        s += " " + ", ".join(i["type"] for i in result["issues"])
+    if result.get("warnings"):
+        s += " ! " + ", ".join(w["type"] for w in result["warnings"])
+    if result.get("matches"):
+        s += " " + " / ".join(m["name"] for m in result["matches"])
+    return s.strip()
+
+
+TOOLS = {
+    "find_customer": lambda a: khata.find_customer(a.get("name", "")),
+    "create_customer": lambda a: khata.create_customer(a.get("name", ""), a.get("note", ""),
+                                                       bool(a.get("user_confirmed")), a.get("lang", "hi")),
+    "list_khatas": lambda a: khata.list_khatas(a.get("only_due", True) is not False),
+    "end_session": lambda a: {"status": "ending", "hint": "Say nothing more; the session closes now."},
+    "get_customer_account": lambda a: khata.get_customer_account(a.get("customer") or a.get("customer_id", "")),
+    "check_stock": lambda a: khata.check_stock(a.get("item", "")),
+    "prepare_entry": lambda a: khata.prepare_entry(a.get("customer") or a.get("customer_id", ""), a.get("kind", ""),
+                                                   a.get("items"), a.get("amount"), a.get("merge_with_pending")),
+    "request_owner_approval": lambda a: khata.request_owner_approval(a.get("draft_id", ""), a.get("reason", "")),
+    "commit_entry": lambda a: khata.commit_entry(a.get("draft_id", ""), bool(a.get("user_confirmed"))),
+    "undo_entry": lambda a: khata.undo_entry(a.get("entry_id"), a.get("reason", "")),
+    "escalate_to_owner": lambda a: khata.escalate_to_owner(a.get("reason", "other"), a.get("summary", "")),
+}
+
+
+def _plain(value):
+    """Convert SDK/proto argument containers into plain JSON values."""
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
+def run_tool(name: str, args: dict) -> tuple[dict, float]:
+    t0 = time.perf_counter()
+    fn = TOOLS.get(name)
+    try:
+        result = fn(args) if fn else {"status": "error", "error": f"unknown_tool {name}"}
+    except Exception as exc:  # report to the model instead of killing the session
+        traceback.print_exc()
+        result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    ms = (time.perf_counter() - t0) * 1000
+    khata.log_action("agent", name, args, result.get("status", ""), _summary(result), round(ms, 1))
+    return result, ms
+
+
+def live_config() -> types.LiveConnectConfig:
+    return types.LiveConnectConfig(
+        response_modalities=[types.Modality.AUDIO],
+        # Shop vocabulary is rebuilt per session so new customers are recognised next time.
+        system_instruction=f"{SYSTEM_PROMPT}\n\n{khata.vocabulary()}",
+        tools=[types.Tool(function_declarations=FUNCTION_DECLARATIONS)],
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE))),
+        realtime_input_config=types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(
+                prefix_padding_ms=300, silence_duration_ms=700)),
+        context_window_compression=types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow()),
+    )
+
+
+class LiveBridge:
+    def __init__(self, conn: Conn):
+        self.conn = conn
+        self.session = None
+        self.closed = False
+        self.turn_audio_started = False
+        self.last_input_ts = 0.0  # last user transcription chunk (server clock)
+        self.vad_end_ts = 0.0  # server VAD end-of-speech, when the model reports it
+        self.tool_ms_this_turn = 0.0
+        self.tokens = 0
+        self.user_buf = ""
+        self.agent_buf = ""
+        self.last_user_wall = 0.0  # wall clock of the person's latest speech or tap
+        self.end_after_turn = False
+        # Repeat filter: a model turn that starts without new user input is held briefly and muted if it
+        # restates what was already said since the person last spoke (Live models can re-answer after each
+        # tool result).
+        self.said_since_user: list[str] = []
+        self.turn_mode: str | None = None  # None (not started) | "live" | "hold" | "mute"
+        self.turn_text = ""
+        self.held_audio: list[bytes] = []
+        self.held_text: list[str] = []
+        self.hold_since = 0.0
+        # Watchdog: Live models occasionally stay silent after the person's turn; nudge once.
+        self.waiting_since = 0.0
+        self.last_user_said = ""
+
+    def flush_transcripts(self) -> None:
+        if self.user_buf.strip():
+            khata.log_transcript("user", self.user_buf.strip())
+        if self.agent_buf.strip():
+            khata.log_transcript("agent", self.agent_buf.strip())
+        self.user_buf = self.agent_buf = ""
+
+    async def send_audio(self, data: bytes) -> None:
+        if self.session and not self.closed:
+            await self.session.send_realtime_input(audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000"))
+
+    async def send_text(self, text: str) -> None:
+        """Text from the shop software (system events); does not count as the person speaking."""
+        if self.session and not self.closed:
+            await self.session.send_realtime_input(text=text)
+
+    async def watchdog(self) -> None:
+        while not self.closed:
+            await asyncio.sleep(1.0)
+            if self.waiting_since and time.perf_counter() - self.waiting_since > 6.0:
+                self.waiting_since = 0.0
+                khata.log_action("system", "nudge_model", {"user_said": self.last_user_said[-120:]}, "nudged",
+                                 "no reply 6 s after the person spoke; asked the model to answer", None)
+                try:
+                    await self.send_text(f"[SYSTEM EVENT] The person is waiting for your answer to: "
+                                         f"\"{self.last_user_said[-200:]}\". Answer now in one short reply.")
+                except Exception:
+                    pass
+
+    async def send_user_text(self, text: str) -> None:
+        """Text the person typed or tapped on the phone; counts as their reply."""
+        self.last_user_wall = time.time()
+        self.waiting_since = time.perf_counter()
+        self.last_user_said = text
+        self.said_since_user = []
+        await self.send_text(text)
+
+    def _start_turn(self) -> None:
+        self.waiting_since = 0.0
+        if self.user_buf.strip():  # log what the person said as soon as the model starts answering
+            khata.log_transcript("user", self.user_buf.strip())
+            self.user_buf = ""
+        if self.turn_mode is None:
+            self.turn_mode = "hold" if self.said_since_user else "live"
+            self.hold_since = time.perf_counter()
+
+    @staticmethod
+    def _norm(text: str) -> str:
+        return " ".join("".join(ch for ch in text.lower() if ch.isalnum() or ch.isspace()).split())
+
+    async def _decide_hold(self, force: bool = False) -> None:
+        if self.turn_mode != "hold":
+            return
+        cur = self._norm(self.turn_text)
+        if not force and len(cur.split()) < 6 and time.perf_counter() - self.hold_since < 1.5:
+            return
+        sim = max((difflib.SequenceMatcher(None, cur, self._norm(prev)[: len(cur) + 15]).ratio()
+                   for prev in self.said_since_user), default=0.0) if cur else 0.0
+        # Also a repeat when most of its words were already said since the person last spoke.
+        words = cur.split()[:14]
+        said = set(" ".join(self._norm(t) for t in self.said_since_user).split())
+        if len(words) >= 5:
+            sim = max(sim, sum(w in said for w in words) / len(words))
+        # Never mute a reply that carries a number not yet said (a total, balance or entry number): that is
+        # new information such as a draft read-back, not a repeat.
+        nums = set(re.findall(r"\d+", self.turn_text))
+        said_nums = set(re.findall(r"\d+", " ".join(self.said_since_user)))
+        new_numbers = bool(nums - said_nums)
+        looks_repeated = bool(cur) and sim >= 0.62 and not new_numbers
+        if looks_repeated and not force and len(cur.split()) < 12 and time.perf_counter() - self.hold_since < 3.0:
+            return  # keep holding: a new number may still come later in the sentence
+        if looks_repeated:
+            self.turn_mode = "mute"
+            khata.log_action("agent", "repeat_suppressed", {"text": self.turn_text[:200]}, "muted",
+                             f"muted a repeated reply (similarity {sim:.2f})", None)
+        else:
+            self.turn_mode = "live"
+            for chunk in self.held_audio:
+                await self.conn.bytes(chunk)
+            for t in self.held_text:
+                self.agent_buf += t
+                await self.conn.json({"type": "agent_text", "text": t})
+        self.held_audio, self.held_text = [], []
+
+    def guard(self, name: str, args: dict) -> dict | None:
+        """Server-side transaction safety the model cannot skip: a commit needs a reply after the draft."""
+        if name == "commit_entry":
+            created = khata.draft_created_at(args.get("draft_id", ""))
+            if created is not None and self.last_user_wall <= created:
+                return {"status": "blocked", "error": "no_user_reply_since_draft",
+                        "hint": "The person has not answered your read-back yet. Stop talking and wait for their yes."}
+        return None
+
+    async def run(self) -> None:
+        client = genai.Client()  # GEMINI_API_KEY, or Vertex via GOOGLE_GENAI_USE_VERTEXAI + project/location
+        await self.conn.json({"type": "status", "status": "connecting", "model": MODEL})
+        try:
+            async with client.aio.live.connect(model=MODEL, config=live_config()) as session:
+                self.session = session
+                hub.bridges.add(self)
+                dog = asyncio.create_task(self.watchdog())
+                await self.conn.json({"type": "status", "status": "live", "model": MODEL})
+                await session.send_realtime_input(
+                    text="[SYSTEM EVENT] Session started. Greet the shopkeeper in one short Hinglish sentence "
+                         "and say you are ready to write the khata.")
+                empty_rounds = 0
+                while not self.closed:
+                    got = 0
+                    async for msg in session.receive():
+                        got += 1
+                        await self.handle(msg)
+                    empty_rounds = 0 if got else empty_rounds + 1
+                    if empty_rounds > 3:
+                        break
+                dog.cancel()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Code 1000 is a normal WebSocket close: the user tapped stop, or Gemini ended the session.
+            normal = self.closed or getattr(exc, "code", None) == 1000
+            if not normal:
+                traceback.print_exc()
+                await self.conn.json({"type": "status", "status": "error", "error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            self.closed = True
+            self.flush_transcripts()
+            hub.bridges.discard(self)
+            await self.conn.json({"type": "status", "status": "closed"})
+
+    async def handle(self, msg) -> None:
+        now = time.perf_counter()
+        va = getattr(msg, "voice_activity", None)
+        if va is not None and str(getattr(va, "voice_activity_type", "")).endswith("ACTIVITY_END"):
+            self.vad_end_ts = now
+        sc = msg.server_content
+        if sc:
+            if sc.interrupted:
+                self.turn_audio_started = False
+                self.turn_mode, self.turn_text, self.held_audio, self.held_text = None, "", [], []
+                if self.agent_buf.strip():
+                    khata.log_transcript("agent", self.agent_buf.strip() + " [interrupted]")
+                    self.agent_buf = ""
+                await self.conn.json({"type": "interrupted"})
+            if sc.input_transcription and sc.input_transcription.text:
+                self.last_input_ts = now
+                self.tool_ms_this_turn = 0.0
+                if self.agent_buf:
+                    self.flush_transcripts()
+                self.user_buf += sc.input_transcription.text
+                self.last_user_wall = time.time()
+                self.said_since_user = []
+                self.waiting_since = now
+                self.last_user_said = self.user_buf
+                await self.conn.json({"type": "user_text", "text": sc.input_transcription.text})
+            if sc.model_turn and sc.model_turn.parts:
+                for part in sc.model_turn.parts:
+                    data = part.inline_data.data if part.inline_data else None
+                    if not data:
+                        continue
+                    self._start_turn()
+                    if self.turn_mode == "hold":
+                        self.held_audio.append(data)
+                        await self._decide_hold()
+                        continue
+                    if self.turn_mode == "mute":
+                        continue
+                    if not self.turn_audio_started:
+                        self.turn_audio_started = True
+                        ref, label = (self.vad_end_ts, "server VAD end") if self.vad_end_ts > self.last_input_ts \
+                            else (self.last_input_ts, "last user transcript")
+                        await self.conn.json({
+                            "type": "first_audio",
+                            "server_ms": round((now - ref) * 1000) if ref else None,
+                            "server_ref": label, "tool_ms": round(self.tool_ms_this_turn)})
+                    await self.conn.bytes(data)
+            if sc.output_transcription and sc.output_transcription.text:
+                text = sc.output_transcription.text
+                self._start_turn()
+                self.turn_text += text
+                if self.turn_mode == "hold":
+                    self.held_text.append(text)
+                    await self._decide_hold()
+                elif self.turn_mode == "live":
+                    self.agent_buf += text
+                    await self.conn.json({"type": "agent_text", "text": text})
+            if sc.turn_complete:
+                await self._decide_hold(force=True)
+                if self.turn_mode != "mute" and self.turn_text.strip():
+                    self.said_since_user.append(self.turn_text)
+                self.turn_mode, self.turn_text = None, ""
+                self.flush_transcripts()
+                self.turn_audio_started = False
+                if self.end_after_turn:
+                    await self.conn.json({"type": "ended_by_voice"})
+                    await self.stop()
+                await self.conn.json({"type": "turn_complete"})
+        if msg.tool_call and msg.tool_call.function_calls:
+            self.waiting_since = 0.0
+            responses = []
+            for fc in msg.tool_call.function_calls:
+                args = _plain(dict(fc.args or {}))
+                blocked = self.guard(fc.name, args)
+                if blocked:
+                    result, ms = blocked, 0.0
+                    khata.log_action("agent", fc.name, args, "blocked", _summary(blocked), 0.0)
+                else:
+                    result, ms = run_tool(fc.name, args)
+                if fc.name == "end_session":
+                    self.end_after_turn = True
+                self.tool_ms_this_turn += ms
+                await self.conn.json({"type": "tool", "name": fc.name, "args": args, "result": result, "ms": round(ms, 1)})
+                responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response={"result": result}))
+            await self.session.send_tool_response(function_responses=responses)
+            await hub.push_state()
+        if msg.tool_call_cancellation:
+            khata.log_action("agent", "tool_call_cancelled", {"ids": list(msg.tool_call_cancellation.ids or [])},
+                             "cancelled", "model cancelled pending tool call (user interrupted)", None)
+            await hub.push_state()
+        if msg.usage_metadata and msg.usage_metadata.total_token_count:
+            self.tokens += msg.usage_metadata.total_token_count
+            await self.conn.json({"type": "usage", "tokens_sum": self.tokens,
+                                  "last": msg.usage_metadata.total_token_count})
+        if msg.go_away:
+            await self.conn.json({"type": "status", "status": "go_away", "error": "Server will close the session soon"})
+
+    async def stop(self) -> None:
+        self.closed = True
+        if self.session:
+            try:
+                await self.session.close()
+            except Exception:
+                pass
+
+
+@app.get("/")
+async def index():
+    return FileResponse(ROOT / "static" / "index.html")
+
+
+@app.get("/owner")
+async def owner():
+    return FileResponse(ROOT / "static" / "owner.html")
+
+
+@app.get("/api/state")
+async def get_state():
+    return khata.state()
+
+
+@app.post("/api/reset")
+async def reset(request: Request):
+    require_code(request)
+    khata.reset()
+    await hub.push_state()
+    return {"ok": True}
+
+
+@app.post("/api/approvals/{approval_id}")
+async def decide(approval_id: str, body: dict, request: Request):
+    require_code(request)
+    approve = body.get("decision") == "approve"
+    res = khata.decide_approval(approval_id, approve)
+    khata.log_action("owner", "approve" if approve else "reject", {"approval_id": approval_id},
+                     res.get("status", ""), _summary(res), None)
+    if res.get("status") in ("approved", "rejected"):
+        if approve:
+            note = (f"[SYSTEM EVENT] Owner APPROVED {approval_id} for draft {res['draft_id']} "
+                    f"({res['customer']}, Rs {res['amount']}). The person already confirmed the read-back: "
+                    f"call commit_entry(draft_id='{res['draft_id']}', user_confirmed=true) and announce it.")
+        else:
+            note = (f"[SYSTEM EVENT] Owner REJECTED {approval_id} for draft {res['draft_id']} "
+                    f"({res['customer']}, Rs {res['amount']}). Do not commit. Tell the person politely; "
+                    f"suggest taking cash or a smaller amount.")
+        for bridge in list(hub.bridges):
+            try:
+                await bridge.send_text(note)
+            except Exception:
+                traceback.print_exc()
+    await hub.push_state()
+    return res
+
+
+@app.post("/api/escalations/{xid}/resolve")
+async def resolve(xid: str, request: Request):
+    require_code(request)
+    res = khata.resolve_escalation(xid)
+    khata.log_action("owner", "resolve_escalation", {"escalation_id": xid}, res["status"], xid, None)
+    await hub.push_state()
+    return res
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    await ws.accept()
+    conn = Conn(ws)
+    hub.clients.add(conn)
+    bridge: LiveBridge | None = None
+    task: asyncio.Task | None = None
+    limit: asyncio.Task | None = None
+    await conn.json({"type": "config", "model": MODEL, "backend": "vertex" if USE_VERTEX else "gemini-api",
+                     "auth": bool(ACCESS_CODE)})
+    await conn.json({"type": "state", "state": khata.state()})
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+            if msg.get("bytes") is not None:
+                if bridge and not bridge.closed:
+                    try:
+                        await bridge.send_audio(msg["bytes"])
+                    except Exception:
+                        pass
+                continue
+            data = json.loads(msg.get("text") or "{}")
+            kind = data.get("type")
+            if kind == "start" and (bridge is None or bridge.closed):
+                if not code_ok(data.get("code")):
+                    await conn.json({"type": "status", "status": "error", "auth": True,
+                                     "error": "Access code chahiye (demo link mein diya hai)"})
+                    await conn.json({"type": "status", "status": "closed"})
+                    continue
+                if len(hub.bridges) >= MAX_LIVE_SESSIONS:
+                    await conn.json({"type": "status", "status": "error",
+                                     "error": "Abhi bahut log demo use kar rahe hain — thodi der baad try karein"})
+                    await conn.json({"type": "status", "status": "closed"})
+                    continue
+                bridge = LiveBridge(conn)
+                task = asyncio.create_task(bridge.run())
+                if limit:
+                    limit.cancel()
+                limit = asyncio.create_task(_session_limit(bridge, conn))
+            elif kind == "stop" and bridge:
+                await bridge.stop()
+            elif kind == "text" and bridge and data.get("text"):
+                await bridge.send_user_text(data["text"])
+    finally:
+        conn.open = False
+        hub.clients.discard(conn)
+        if bridge:
+            await bridge.stop()
+        if task:
+            task.cancel()
+        if limit:
+            limit.cancel()
+
+
+async def _session_limit(bridge: "LiveBridge", conn: Conn) -> None:
+    """Cap each live session's length so an abandoned phone does not keep streaming."""
+    await asyncio.sleep(MAX_SESSION_S)
+    if not bridge.closed:
+        await conn.json({"type": "status", "status": "error",
+                         "error": f"Demo session {MAX_SESSION_S // 60} minute ke baad band hota hai — dobara mic dabaiye"})
+        await bridge.stop()
+
+
+def _lan_ips() -> list[str]:
+    import socket
+
+    ips = set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))  # no packet is sent; picks the LAN interface
+            ips.add(s.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        ips.update(i[4][0] for i in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET))
+    except OSError:
+        pass
+    return sorted(ip for ip in ips if not ip.startswith("127."))
+
+
+def _self_signed_cert(ips: list[str]) -> tuple[Path, Path]:
+    """Self-signed cert so phones on the same Wi-Fi get a secure context (needed for the mic)."""
+    import datetime
+    import ipaddress
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    cert_p, key_p = ROOT / "cert.pem", ROOT / "key.pem"
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "voice-bahi-khata.local")])
+    san = [x509.DNSName("localhost")] + [x509.IPAddress(ipaddress.ip_address(i)) for i in ["127.0.0.1", *ips]]
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=30))
+            .add_extension(x509.SubjectAlternativeName(san), critical=False).sign(key, hashes.SHA256()))
+    cert_p.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_p.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                        serialization.NoEncryption()))
+    return cert_p, key_p
+
+
+if __name__ == "__main__":
+    import sys
+
+    import uvicorn
+
+    if "--lan" in sys.argv:
+        # Phone on the same Wi-Fi: HTTPS on all interfaces (browsers allow the mic only on HTTPS or localhost).
+        port = int(os.environ.get("PORT", "8443"))
+        ips = _lan_ips()
+        cert, key = _self_signed_cert(ips)
+        print("\n  Open on your phone (same Wi-Fi), accept the certificate warning once:")
+        for ip in ips:
+            print(f"    Shopkeeper app : https://{ip}:{port}")
+            print(f"    Owner dashboard: https://{ip}:{port}/owner", flush=True)
+        print()
+        uvicorn.run(app, host="0.0.0.0", port=port, ssl_certfile=str(cert), ssl_keyfile=str(key))
+    else:
+        uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "8000")))

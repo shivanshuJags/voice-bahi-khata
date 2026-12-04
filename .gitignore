@@ -1,0 +1,8 @@
+.env
+khata.db
+__pycache__/
+.env.bak
+cert.pem
+key.pem
+*.pptx
+*.pdf

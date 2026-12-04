@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+*.db
+*.pem
+__pycache__/
+.git/
+*.pptx
+*.pdf

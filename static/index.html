@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#07070c">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Munshi ji · Voice Bahi-Khata</title>
+  <link rel="stylesheet" href="/static/mobile.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div>
+      <div class="title">Munshi ji</div>
+      <div class="sub" id="shop">Voice Bahi-Khata</div>
+    </div>
+    <div class="top-right">
+      <span class="pill" id="lat" title="voice→voice latency, last turn">⚡ –</span>
+      <button class="icon-btn" id="menu-btn" aria-label="Settings">⋯</button>
+    </div>
+  </header>
+
+  <section class="stage">
+    <div class="orb idle" id="orb">
+      <div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div>
+      <div class="core"></div>
+    </div>
+    <div class="state" id="state">Tap karke boliye</div>
+    <div class="captions">
+      <p class="cap-user" id="cap-user"></p>
+      <p class="cap-agent" id="cap-agent"></p>
+    </div>
+  </section>
+
+  <section class="cards" id="cards"></section>
+
+  <footer class="dock">
+    <button class="mic" id="mic" aria-label="Start">
+      <svg viewBox="0 0 24 24" class="ic-mic"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></svg>
+      <svg viewBox="0 0 24 24" class="ic-stop"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+    </button>
+    <div class="dock-hint" id="hint">Earphones lagake best kaam karta hai</div>
+  </footer>
+</div>
+
+<div class="sheet" id="sheet" hidden>
+  <div class="sheet-body">
+    <div class="sheet-grab"></div>
+    <h3>Settings</h3>
+    <label class="row"><span>Shop noise mix karo (demo)</span><input type="checkbox" id="noise-on"></label>
+    <label class="row"><span>Noise level</span><input type="range" id="noise-level" min="0" max="0.25" step="0.01" value="0.08"></label>
+    <div class="row"><span>Median latency</span><b id="lat-p50">–</b></div>
+    <div class="row"><span>Server-side latency</span><b id="lat-server">–</b></div>
+    <div class="row"><span>Tokens (session)</span><b id="tokens">0</b></div>
+    <div class="row"><span>Model</span><code id="model">–</code></div>
+    <a class="owner-link" href="/owner" target="_blank">Owner dashboard kholo ↗</a>
+    <button class="close" id="sheet-close">Done</button>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

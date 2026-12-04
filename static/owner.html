@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Owner dashboard · Voice Bahi-Khata</title>
+  <link rel="stylesheet" href="/static/owner.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo">📒</span>
+    <div>
+      <h1>Owner dashboard</h1>
+      <p id="shop">Voice Bahi-Khata · live view of what Munshi ji does</p>
+    </div>
+  </div>
+  <div class="metrics">
+    <div class="metric"><span id="m-entries">0</span><label>entries live</label></div>
+    <div class="metric"><span id="m-auto">–</span><label>no-human rate</label></div>
+    <div class="metric"><span id="m-approvals">0</span><label>approvals</label></div>
+    <div class="metric"><span id="m-esc">0</span><label>handoffs</label></div>
+    <div class="metric"><span id="m-clar">0</span><label>clarifications</label></div>
+    <div class="metric"><span id="m-undo">0</span><label>undos</label></div>
+  </div>
+</header>
+
+<main>
+  <section class="col">
+    <div class="card owner">
+      <h2>👤 Approvals &amp; handoffs <span class="tag">human-in-the-loop</span></h2>
+      <div id="approvals"></div>
+      <div id="escalations"></div>
+    </div>
+    <div class="card">
+      <h2>⚙️ Agent actions <span class="tag">workflow log</span></h2>
+      <ol id="actions" class="actions"></ol>
+    </div>
+  </section>
+
+  <section class="col">
+    <div class="card">
+      <h2>📒 Khata entries</h2>
+      <table id="entries"></table>
+    </div>
+    <div class="card">
+      <h2>💬 WhatsApp outbox <span class="tag">mock</span></h2>
+      <div id="outbox" class="outbox"></div>
+    </div>
+  </section>
+
+  <section class="col">
+    <div class="card">
+      <h2>Customers</h2>
+      <table id="customers"></table>
+    </div>
+    <div class="card">
+      <h2>Stock</h2>
+      <table id="items"></table>
+    </div>
+    <button id="reset" class="reset">Reset demo data</button>
+  </section>
+</main>
+<script src="/static/owner.js"></script>
+</body>
+</html>
