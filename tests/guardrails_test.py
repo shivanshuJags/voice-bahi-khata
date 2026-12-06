@@ -141,6 +141,20 @@ def t_internal_leak():
     assert not bad, bad
 
 
+def t_commit_needs_spoken_readback():
+    """A draft whose amount was never spoken cannot be committed, even after the person said 'haan'."""
+    import time as _t
+    b = bridge()
+    d = server.khata.prepare_entry("Sunita Devi", "credit_sale", [{"item": "cheeni", "quantity": 1}])
+    b.readback[d["draft_id"]] = {"nums": [server._num(d["total"]), server._num(d["balance_after"])], "at": 0.0}
+    b.last_user_wall = _t.time() + 1                                  # person said "haan"
+    blocked = b.guard("commit_entry", {"draft_id": d["draft_id"]})
+    assert blocked and blocked["error"] == "draft_not_read_back", blocked
+    b._note_readback("Sunita Devi ka total 45 rupaye, naya balance ४४५ rupaye, likh doon?")  # Devanagari digits
+    b.last_user_wall = _t.time() + 2                                  # "haan" after the read-back
+    assert b.guard("commit_entry", {"draft_id": d["draft_id"]}) is None
+
+
 TESTS = [v for k, v in dict(globals()).items() if k.startswith("t_")]
 
 if __name__ == "__main__":

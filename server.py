@@ -152,6 +152,17 @@ def _plain(value):
     return value
 
 
+_DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+
+
+def _num(value) -> str:
+    """A rupee amount as it is usually transcribed: 1100, 422.5 -> '1100', '422'."""
+    try:
+        return str(int(float(value)))
+    except (TypeError, ValueError):
+        return ""
+
+
 def run_tool(name: str, args: dict) -> tuple[dict, float]:
     t0 = time.perf_counter()
     fn = TOOLS.get(name)
@@ -213,6 +224,8 @@ class LiveBridge:
         self.end_requested_at = 0.0
         self.end_spoke = False
         self.end_after_turn = False
+        # Read-back proof: draft_id -> numbers that must be spoken (total / new balance) and when they were spoken.
+        self.readback: dict[str, dict] = {}
         # Guardrails: severe abuse from the person is counted; the agent's own speech is screened too.
         self.abuse_count = 0
         self.abuse_flagged_utt = False
@@ -346,6 +359,11 @@ class LiveBridge:
     def guard(self, name: str, args: dict) -> dict | None:
         """Server-side transaction safety the model cannot skip: a commit needs a reply after the draft."""
         if name == "commit_entry":
+            rb = self.readback.get(args.get("draft_id", ""))
+            if rb and not (rb["at"] and rb["at"] < self.last_user_wall):
+                return {"status": "blocked", "error": "draft_not_read_back",
+                        "hint": f"You have not read this draft back yet. Say the total ({rb['nums'][0]} rupaye) and "
+                                f"the new balance, ask 'likh doon?', and wait for the person's yes."}
             created = khata.draft_created_at(args.get("draft_id", ""))
             if created is not None and self.last_user_wall <= created:
                 return {"status": "blocked", "error": "no_user_reply_since_draft",
@@ -452,6 +470,8 @@ class LiveBridge:
                 text = sc.output_transcription.text
                 self._start_turn()
                 self.turn_text += text
+                if self.turn_mode != "mute":
+                    self._note_readback(self.turn_text)
                 unsafe = guardrails.classify(self.turn_text) == "severe"
                 if self.turn_mode in ("live", "hold") and (unsafe or guardrails.leaks_internal(self.turn_text)):
                     # Abuse (e.g. echoing the person) or the model's reasoning read aloud: cut audio, drop the turn.
@@ -494,6 +514,9 @@ class LiveBridge:
                     khata.log_action("agent", fc.name, args, "blocked", _summary(blocked), 0.0)
                 else:
                     result, ms = run_tool(fc.name, args)
+                if fc.name == "prepare_entry" and result.get("status") == "draft_ready" and result.get("draft_id"):
+                    self.readback[result["draft_id"]] = {
+                        "nums": [_num(result.get("total")), _num(result.get("balance_after"))], "at": 0.0}
                 if fc.name == "prepare_entry" and result.get("status") in ("draft_ready", "needs_clarification"):
                     self.turn_draft_customer = str(args.get("customer") or args.get("customer_id") or "").strip().lower()
                 if fc.name == "end_session":
@@ -516,6 +539,13 @@ class LiveBridge:
                                   "last": msg.usage_metadata.total_token_count})
         if msg.go_away:
             await self.conn.json({"type": "status", "status": "go_away", "error": "Server will close the session soon"})
+
+    def _note_readback(self, spoken: str) -> None:
+        """Mark drafts whose total or new balance has been spoken aloud."""
+        said = set(re.findall(r"\d+", spoken.translate(_DEVANAGARI_DIGITS).replace(",", "")))
+        for rb in self.readback.values():
+            if not rb["at"] and said & set(rb["nums"]):
+                rb["at"] = time.time()
 
     async def _end_fallback(self) -> None:
         """Close even if the model never finishes its goodbye turn."""
