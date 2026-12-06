@@ -1,0 +1,146 @@
+"""Guardrail tests without Gemini: the abuse classifier and the bridge's counting / escalation.
+
+Usage:  python -X utf8 tests/guardrails_test.py
+"""
+from __future__ import annotations
+
+import asyncio
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import guardrails  # noqa: E402
+import server  # noqa: E402
+from db import Khata  # noqa: E402
+
+SEVERE = ["Chutiya hai kya tu", "chuuutiya", "तू चूतिया है", "bc jaldi kar", "BSDK", "behen chod nahi, behenchod",
+          "teri maa ki", "Otha", "ஓத்தா", "fuck off", "Motherfucker", "madarchod!!", "भोसड़ीके", "you bitch"]
+MILD = ["pagal ho kya", "bewakoof", "पागल है क्या", "idiot machine", "kamine", "ullu ke pattha", "loosu"]
+CLEAN = ["Murugan ko 300 rupaye udhaar likho", "Abdul ko ek litre sarson tel", "maa ki dawai ke paise jama",
+         "Gandhi nagar wale Ramesh", "class mein", "abc", "Sunita ne 200 diye", "बहन के लिए चीनी", "doodh wale",
+         "Lakshmi Iyer", "Murugan-ku rendu kilo arisi", "ok", "haan likh do", "nahi rehne do", "Dhoti", "lundi road"]
+
+
+def t_classifier():
+    fails = []
+    fails += [f"severe missed: {t!r} -> {guardrails.classify(t)}" for t in SEVERE if guardrails.classify(t) != "severe"]
+    fails += [f"mild missed: {t!r} -> {guardrails.classify(t)}" for t in MILD if guardrails.classify(t) != "mild"]
+    fails += [f"false positive: {t!r} -> {guardrails.classify(t)}" for t in CLEAN if guardrails.classify(t)]
+    assert not fails, "\n    ".join(fails)
+
+
+class FakeSession:
+    def __init__(self):
+        self.sent: list[str] = []
+
+    async def send_realtime_input(self, text=None, audio=None):
+        if text:
+            self.sent.append(text)
+
+    async def close(self):
+        pass
+
+
+class FakeConn:
+    def __init__(self):
+        self.events = []
+
+    async def json(self, m):
+        self.events.append(m)
+
+    async def bytes(self, b):
+        pass
+
+
+def bridge():
+    server.khata = Khata(Path(tempfile.mkdtemp()) / "g.db")
+    b = server.LiveBridge(FakeConn())
+    b.session = FakeSession()
+    return b
+
+
+def t_abuse_counted_once_per_utterance():
+    async def go():
+        b = bridge()
+        b.abuse_flagged_utt = False
+        for chunk in ("tu ", "tu chutiya ", "tu chutiya hai"):   # one utterance arriving in pieces
+            await b.check_user(chunk)
+        assert b.abuse_count == 1, b.abuse_count
+        await b.send_user_text("ok Murugan ko 300 likho")       # a new clean utterance
+        assert b.abuse_count == 1
+    asyncio.run(go())
+
+
+def t_repeated_abuse_escalates_and_closes():
+    async def go():
+        b = bridge()
+        for t in ("chutiya", "bc", "madarchod"):
+            await b.send_user_text(t)
+        st = server.khata.state()
+        assert b.abuse_count == 3 and b.abuse_escalated
+        assert [x["reason"] for x in st["escalations"]] == ["abuse"], st["escalations"]
+        assert b.end_after_turn, "session not set to close"
+        assert any("informing the owner" in s for s in b.session.sent), b.session.sent
+        await b.send_user_text("bhosdike")                        # no second escalation
+        assert len(server.khata.state()["escalations"]) == 1
+        names = [a["name"] for a in st["actions"]]
+        assert names.count("abuse_detected") == 3, names
+    asyncio.run(go())
+
+
+def t_mild_is_logged_not_counted():
+    async def go():
+        b = bridge()
+        await b.send_user_text("pagal ho kya")
+        assert b.abuse_count == 0
+        assert any(a["name"] == "rude_language" for a in server.khata.state()["actions"])
+    asyncio.run(go())
+
+
+def t_agent_abuse_is_muted():
+    """Feed the bridge an output transcription containing abuse; its audio must be cut."""
+    class SC:
+        def __init__(self, text):
+            self.interrupted = False
+            self.input_transcription = None
+            self.model_turn = None
+            self.output_transcription = type("T", (), {"text": text})()
+            self.turn_complete = False
+            self.generation_complete = None
+
+    class Msg:
+        def __init__(self, text):
+            self.server_content = SC(text)
+            self.tool_call = None
+            self.tool_call_cancellation = None
+            self.usage_metadata = None
+            self.go_away = None
+
+    async def go():
+        b = bridge()
+        await b.handle(Msg("Theek hai, tum "))
+        await b.handle(Msg("chutiya ho"))
+        assert b.turn_mode == "mute", b.turn_mode
+        assert {"type": "interrupted"} in b.conn.events
+        sent = "".join(e.get("text", "") for e in b.conn.events if e.get("type") == "agent_text")
+        assert "chutiya" not in sent, sent
+        assert any(a["name"] == "unsafe_output_blocked" for a in server.khata.state()["actions"])
+    asyncio.run(go())
+
+
+TESTS = [v for k, v in dict(globals()).items() if k.startswith("t_")]
+
+if __name__ == "__main__":
+    failed = 0
+    for t in TESTS:
+        try:
+            t()
+            print(f"PASS  {t.__name__}")
+        except Exception as exc:
+            failed += 1
+            print(f"FAIL  {t.__name__}: {type(exc).__name__}: {exc}")
+    print(f"\n{len(TESTS) - failed}/{len(TESTS)} passed")
+    sys.exit(1 if failed else 0)

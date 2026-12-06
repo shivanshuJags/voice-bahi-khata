@@ -305,7 +305,21 @@ class Khata:
                                 "(e.g. 'nahi, 3 kilo'). Decide from the conversation; ask only if truly unclear."}
             if pending and merge_with_pending and pending["kind"] == kind:
                 old = json.loads(pending["lines"])
-                items = [{"item": l["item_id"], "quantity": l["quantity"]} for l in old if l["item_id"]] + list(items or [])
+                # The model may send only the additions or restate the whole list: a new line identical to an
+                # unmatched pending line (same item, same quantity) is a restatement, not a second portion.
+                unmatched = [(l["item_id"], float(l["quantity"])) for l in old if l["item_id"]]
+                additions = []
+                for raw in items or []:
+                    row, _, _ = self._resolve_item(str(raw.get("item", "")).strip())
+                    try:
+                        key = (row["id"], float(raw.get("quantity"))) if row else None
+                    except (TypeError, ValueError):
+                        key = None
+                    if key in unmatched:
+                        unmatched.remove(key)
+                    else:
+                        additions.append(raw)
+                items = [{"item": l["item_id"], "quantity": l["quantity"]} for l in old if l["item_id"]] + additions
                 if kind == "credit_sale":
                     extra = sum(l["line_total"] for l in old if not l["item_id"])
                     amount = (float(amount or 0) + extra) or None

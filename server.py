@@ -41,6 +41,7 @@ from google.genai import types  # noqa: E402
 
 from agent import FUNCTION_DECLARATIONS, SYSTEM_PROMPT  # noqa: E402
 from db import Khata  # noqa: E402
+import guardrails  # noqa: E402
 
 USE_VERTEX = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true", "yes")
 MODEL = os.environ.get("LIVE_MODEL") or (
@@ -50,6 +51,7 @@ VOICE = os.environ.get("LIVE_VOICE", "Kore")
 ACCESS_CODE = os.environ.get("ACCESS_CODE", "")
 MAX_LIVE_SESSIONS = int(os.environ.get("MAX_LIVE_SESSIONS", "3"))
 MAX_SESSION_S = int(os.environ.get("MAX_SESSION_SECONDS", "600"))
+ABUSE_LIMIT = int(os.environ.get("ABUSE_LIMIT", "3"))  # severe abuse turns before handing to the owner
 
 
 def code_ok(value: str | None) -> bool:
@@ -160,7 +162,21 @@ def run_tool(name: str, args: dict) -> tuple[dict, float]:
         result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
     ms = (time.perf_counter() - t0) * 1000
     khata.log_action("agent", name, args, result.get("status", ""), _summary(result), round(ms, 1))
-    return result, ms
+    return _with_next_step(name, result), ms
+
+
+def _with_next_step(name: str, result: dict) -> dict:
+    """Tell the model what a result means for what it may say next (it must never claim an unsaved entry)."""
+    status = result.get("status")
+    if name == "commit_entry" and status not in ("committed", "already_committed"):
+        return {**result, "next": "NOT saved. Do not say it was written. Tell the person briefly why, "
+                                  "and if there is no valid draft, call prepare_entry and read it back again."}
+    if name == "create_customer" and status == "created":
+        return {**result, "next": f"Khata opened, but there is NO draft yet. Now call prepare_entry with "
+                                  f"customer='{result.get('customer_id')}' for the original request and read it back."}
+    if name == "undo_entry" and status != "undone":
+        return {**result, "next": "Nothing was undone. Tell the person briefly why."}
+    return result
 
 
 def live_config() -> types.LiveConnectConfig:
@@ -197,6 +213,10 @@ class LiveBridge:
         self.end_requested_at = 0.0
         self.end_spoke = False
         self.end_after_turn = False
+        # Guardrails: severe abuse from the person is counted; the agent's own speech is screened too.
+        self.abuse_count = 0
+        self.abuse_flagged_utt = False
+        self.abuse_escalated = False
         # Repeat filter: a model turn that starts without new user input is held briefly and muted if it
         # restates what was already said since the person last spoke (Live models can re-answer after each
         # tool result).
@@ -246,13 +266,41 @@ class LiveBridge:
         self.waiting_since = time.perf_counter()
         self.last_user_said = text
         self.said_since_user = []
+        self.abuse_flagged_utt = False
+        await self.check_user(text)
         await self.send_text(text)
+
+    async def check_user(self, text: str) -> None:
+        """Count severe abuse once per utterance; after ABUSE_LIMIT, hand to the owner and close politely."""
+        level = guardrails.classify(text)
+        if not level or self.abuse_flagged_utt:
+            return
+        self.abuse_flagged_utt = True
+        if level == "mild":
+            khata.log_action("guardrail", "rude_language", {}, "noted", "mild insult from the speaker", None)
+            return
+        self.abuse_count += 1
+        khata.log_action("guardrail", "abuse_detected", {"count": self.abuse_count}, "flagged",
+                         f"severe abuse from the speaker ({self.abuse_count}/{ABUSE_LIMIT})", None)
+        if self.abuse_count >= ABUSE_LIMIT and not self.abuse_escalated:
+            self.abuse_escalated = True
+            res = khata.escalate_to_owner("abuse", f"Speaker used severe abusive language {self.abuse_count} times; "
+                                                   "voice session closed.")
+            khata.log_action("guardrail", "escalate_to_owner", {"reason": "abuse"}, res["status"],
+                             f"session closed after repeated abuse ({res.get('escalation_id')})", None)
+            self.end_after_turn, self.end_requested_at, self.end_spoke = True, time.time(), False
+            asyncio.create_task(self._end_fallback())
+            await self.send_text("[SYSTEM EVENT] The person keeps using abusive language. Calmly say in one short "
+                                 "sentence that you are informing the owner and closing this session. Do not "
+                                 "repeat their words and do not call any tool.")
+        await hub.push_state()
 
     def _start_turn(self) -> None:
         self.waiting_since = 0.0
         if self.user_buf.strip():  # log what the person said as soon as the model starts answering
             khata.log_transcript("user", self.user_buf.strip())
             self.user_buf = ""
+            self.abuse_flagged_utt = False
         if self.turn_mode is None:
             self.turn_mode = "hold" if self.said_since_user else "live"
             self.hold_since = time.perf_counter()
@@ -314,9 +362,9 @@ class LiveBridge:
         return None
 
     async def run(self) -> None:
-        client = genai.Client()  # GEMINI_API_KEY, or Vertex via GOOGLE_GENAI_USE_VERTEXAI + project/location
         await self.conn.json({"type": "status", "status": "connecting", "model": MODEL})
         try:
+            client = genai.Client()  # GEMINI_API_KEY, or Vertex via GOOGLE_GENAI_USE_VERTEXAI + project/location
             async with client.aio.live.connect(model=MODEL, config=live_config()) as session:
                 self.session = session
                 hub.bridges.add(self)
@@ -369,6 +417,7 @@ class LiveBridge:
                 if self.agent_buf:
                     self.flush_transcripts()
                 self.user_buf += sc.input_transcription.text
+                await self.check_user(self.user_buf)
                 self.last_user_wall = time.time()
                 self.turn_draft_customer = ""
                 self.said_since_user = []
@@ -402,6 +451,13 @@ class LiveBridge:
                 text = sc.output_transcription.text
                 self._start_turn()
                 self.turn_text += text
+                if self.turn_mode in ("live", "hold") and guardrails.classify(self.turn_text) == "severe":
+                    # The agent itself produced abuse (e.g. echoing the person): cut its audio and drop the turn.
+                    self.turn_mode, self.held_audio, self.held_text = "mute", [], []
+                    self.agent_buf = ""
+                    await self.conn.json({"type": "interrupted"})
+                    khata.log_action("guardrail", "unsafe_output_blocked", {}, "muted",
+                                     "agent reply contained abusive words; audio cut", None)
                 if self.turn_mode == "hold":
                     self.held_text.append(text)
                     await self._decide_hold()
@@ -550,7 +606,12 @@ async def ws_endpoint(ws: WebSocket):
                     except Exception:
                         pass
                 continue
-            data = json.loads(msg.get("text") or "{}")
+            try:
+                data = json.loads(msg.get("text") or "{}")
+            except ValueError:
+                continue  # malformed client message: ignore it, keep the connection
+            if not isinstance(data, dict):
+                continue
             kind = data.get("type")
             if kind == "start" and (bridge is None or bridge.closed):
                 if not code_ok(data.get("code")):
