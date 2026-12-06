@@ -356,8 +356,9 @@ class LiveBridge:
             cust = str(args.get("customer") or args.get("customer_id") or "").strip().lower()
             if self.turn_draft_customer and cust and cust != self.turn_draft_customer:
                 return {"status": "one_at_a_time", "error": "finish_current_draft_first",
-                        "hint": f"Read back only the draft for {self.turn_draft_customer} now and wait for the "
-                                f"person's answer. After it is committed or dropped, call prepare_entry for "
+                        "hint": f"No draft exists for {args.get('customer') or args.get('customer_id')} yet: do not "
+                                f"mention them or any amount for them now. Read back only the draft for "
+                                f"{self.turn_draft_customer} and wait for the person's answer. After it is committed or dropped, call prepare_entry for "
                                 f"{args.get('customer') or args.get('customer_id')} and read that back separately."}
         return None
 
