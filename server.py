@@ -163,6 +163,45 @@ def _num(value) -> str:
         return ""
 
 
+# Spoken Hindi number words as transcribed (Roman or Devanagari): "do sau" -> 200, "ग्यारह सौ" -> 1100.
+_NUM_WORDS = {
+    **dict.fromkeys(["ek", "एक"], 1), **dict.fromkeys(["do", "दो"], 2), **dict.fromkeys(["teen", "tin", "तीन"], 3),
+    **dict.fromkeys(["char", "chaar", "चार"], 4), **dict.fromkeys(["paanch", "panch", "पांच", "पाँच"], 5),
+    **dict.fromkeys(["chhe", "chhah", "che", "छह", "छः", "छे"], 6), **dict.fromkeys(["saat", "सात"], 7),
+    **dict.fromkeys(["aath", "आठ"], 8), **dict.fromkeys(["nau", "नौ"], 9), **dict.fromkeys(["das", "दस"], 10),
+    **dict.fromkeys(["gyarah", "gyara", "ग्यारह"], 11), **dict.fromkeys(["barah", "bara", "बारह"], 12),
+    **dict.fromkeys(["terah", "तेरह"], 13), **dict.fromkeys(["chaudah", "चौदह"], 14),
+    **dict.fromkeys(["pandrah", "pandrah", "पंद्रह", "पन्द्रह"], 15), **dict.fromkeys(["solah", "सोलह"], 16),
+    **dict.fromkeys(["satrah", "सत्रह"], 17), **dict.fromkeys(["atharah", "अठारह"], 18),
+    **dict.fromkeys(["unnis", "उन्नीस"], 19), **dict.fromkeys(["bees", "bis", "बीस"], 20),
+    **dict.fromkeys(["pachchis", "pachis", "पच्चीस"], 25), **dict.fromkeys(["tees", "तीस"], 30),
+    **dict.fromkeys(["chalis", "chaalis", "चालीस"], 40), **dict.fromkeys(["paintalis", "पैंतालीस"], 45),
+    **dict.fromkeys(["pachaas", "pachas", "पचास"], 50), **dict.fromkeys(["saath", "साठ"], 60),
+    **dict.fromkeys(["sattar", "सत्तर"], 70), **dict.fromkeys(["assi", "अस्सी"], 80),
+    **dict.fromkeys(["nabbe", "नब्बे"], 90),
+}
+_HUNDRED = {"sau", "सौ"}
+_THOUSAND = {"hazaar", "hazar", "हज़ार", "हजार"}
+
+
+def _spoken_numbers(text: str) -> set[str]:
+    """Digits and Hindi number words in agent speech, as digit strings."""
+    found = set(re.findall(r"\d+", text.translate(_DEVANAGARI_DIGITS).replace(",", "")))
+    total = cur = 0
+    for w in re.findall(r"[\wऀ-ॿ]+", text.lower()) + [""]:
+        if w in _NUM_WORDS:
+            cur += _NUM_WORDS[w]
+        elif w in _HUNDRED:
+            cur = (cur or 1) * 100
+        elif w in _THOUSAND:
+            total, cur = total + (cur or 1) * 1000, 0
+        else:
+            if total + cur:
+                found.add(str(total + cur))
+            total = cur = 0
+    return found
+
+
 def run_tool(name: str, args: dict) -> tuple[dict, float]:
     t0 = time.perf_counter()
     fn = TOOLS.get(name)
@@ -628,7 +667,7 @@ class LiveBridge:
 
     def _note_readback(self, spoken: str) -> None:
         """Mark drafts whose total or new balance has been spoken aloud."""
-        said = set(re.findall(r"\d+", spoken.translate(_DEVANAGARI_DIGITS).replace(",", "")))
+        said = _spoken_numbers(spoken)
         for rb in self.readback.values():
             if not rb["at"] and said & set(rb["nums"]):
                 rb["at"] = time.time()

@@ -150,7 +150,7 @@ def t_commit_needs_spoken_readback():
     b.last_user_wall = _t.time() + 1                                  # person said "haan"
     blocked = b.guard("commit_entry", {"draft_id": d["draft_id"]})
     assert blocked and blocked["error"] == "draft_not_read_back", blocked
-    b._note_readback("Sunita Devi ka total 45 rupaye, naya balance ४४५ rupaye, likh doon?")  # Devanagari digits
+    b._note_readback("Sunita Devi ka ek kilo cheeni, naya balance चार सौ पैंतालीस रुपये होगा, likh doon?")  # words
     b.last_user_wall = _t.time() + 2                                  # "haan" after the read-back
     assert b.guard("commit_entry", {"draft_id": d["draft_id"]}) is None
 
@@ -198,7 +198,7 @@ def t_false_save_claim():
     assert not b.false_save_claim("Entry E1001 darj ho gayi")
     b.committed_since_user = False                                     # person spoke again ("ok")
     assert not b.false_save_claim("Ji, entry ho gayi hai")             # the latest draft really is saved
-    for claim in ("लिख दिया है", "300 jud gaye", "save ho gaya"):
+    for claim in ("लिख दिया है", "300 jud gaye", "save ho gaya", "300 rupaye Jama ho gaye", "likh diye", "do sau rupaye dard ho gaye hain"):
         assert guardrails.claims_saved(claim), claim
 
 

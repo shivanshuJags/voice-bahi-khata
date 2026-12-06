@@ -82,13 +82,13 @@ def leaks_internal(text: str) -> bool:
     return bool(_INTERNAL.search(text or ""))
 
 
-# The agent saying an entry is saved ("darj ho gaya", "likh diya"). Only true right after commit_entry succeeds;
+# The agent saying an entry is saved ("darj ho gaya", "likh diya"; "darj" is often transcribed "dard"/"darz"). Only true right after commit_entry succeeds;
 # the bridge checks that. Future-tense read-backs ("naya balance hoga", "likh doon?") do not match.
 _SAVED = re.compile(
-    r"\bdarj (ho|kar) ?(gaya|gayi|gai|gaye|diya|di|dia)\b|\blikh (diya|di|dia|liya|li)\b|\bjo(d|r) (diya|di)\b"
+    r"\bdar(j|z|d) (ho|kar) ?(gaya|gayi|gai|gaye|diya|diye|di|dia)\b|\bjama ho ?(gaya|gayi|gai|gaye)\b|\blikh (diya|diye|di|dia|liya|liye|li)\b|\bjo(d|r) (diya|diye|di)\b"
     r"|\bju(d|r) (gaya|gayi|gaye|gai)\b|\bchadha (diya|di)\b|\bchadh (gaya|gayi|gaye)\b"
     r"|\bentry (ho gayi|ho gaya|ho gai|ban gayi|ban gaya)\b|\bsave (ho gaya|ho gayi|kar diya)\b"
-    r"|दर्ज (हो|कर) ?(गया|गयी|गई|गए|दिया|दी)|लिख (दिया|दी|लिया)|जु(ड़|ड) (गया|गए|गई)|एंट्री (हो|बन) (गयी|गई|गया)",
+    r"|दर्(ज|ज़|द) (हो|कर) ?(गया|गयी|गई|गए|दिया|दिए|दी)|जमा हो ?(गया|गयी|गई|गए)|लिख (दिया|दिए|दी|लिया)|जु(ड़|ड) (गया|गए|गई)|एंट्री (हो|बन) (गयी|गई|गया)",
     re.IGNORECASE)
 
 
