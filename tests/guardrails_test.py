@@ -187,6 +187,21 @@ def t_deferred_request_reminded_after_refusal():
     assert [d["customer"] for d in b.deferred] == ["sunita"]
 
 
+def t_false_save_claim():
+    """'300 rupaye darj ho gaye' with no successful commit is muted; after a real commit it is allowed."""
+    b = bridge()
+    assert not b.false_save_claim("entry ho gayi")                    # no draft at all: nothing to misreport
+    b.last_draft_id = "D101"
+    assert b.false_save_claim("Murugan ke khate mein 300 rupaye darj ho gaye hain")
+    assert not b.false_save_claim("Murugan ke khate mein 300 rupaye, naya balance 1100 hoga, likh doon?")
+    b.committed_since_user, b.committed_ids = True, {"D101"}
+    assert not b.false_save_claim("Entry E1001 darj ho gayi")
+    b.committed_since_user = False                                     # person spoke again ("ok")
+    assert not b.false_save_claim("Ji, entry ho gayi hai")             # the latest draft really is saved
+    for claim in ("लिख दिया है", "300 jud gaye", "save ho gaya"):
+        assert guardrails.claims_saved(claim), claim
+
+
 TESTS = [v for k, v in dict(globals()).items() if k.startswith("t_")]
 
 if __name__ == "__main__":

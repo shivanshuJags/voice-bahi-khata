@@ -231,6 +231,10 @@ class LiveBridge:
         self.deferred_nudged = False
         self._pending_tool_events: list[dict] = []
         self.tools_since_user = 0
+        # False "saved" claims: the latest draft and whether a commit succeeded since the person last spoke.
+        self.last_draft_id = ""
+        self.committed_ids: set[str] = set()
+        self.committed_since_user = False
         # Guardrails: severe abuse from the person is counted; the agent's own speech is screened too.
         self.abuse_count = 0
         self.abuse_flagged_utt = False
@@ -282,6 +286,7 @@ class LiveBridge:
         self.last_user_wall = time.time()
         self.turn_draft_customer = ""
         self.tools_since_user = 0
+        self.committed_since_user = False
         self.waiting_since = time.perf_counter()
         self.last_user_said = text
         self.said_since_user = []
@@ -389,6 +394,10 @@ class LiveBridge:
                                 f"queued this request and will give it back to you after that draft is settled."}
         return None
 
+    def false_save_claim(self, spoken: str) -> bool:
+        """The agent says 'written' while the latest draft is unsaved and nothing was committed since the person spoke."""
+        return bool(self.last_draft_id) and self.last_draft_id not in self.committed_ids             and not self.committed_since_user and guardrails.claims_saved(spoken)
+
     def resume_deferred(self, result: dict) -> dict:
         """After a commit, draft the next queued request so it is read back instead of forgotten."""
         if not self.deferred:
@@ -402,6 +411,7 @@ class LiveBridge:
         if nxt.get("status") in ("draft_ready", "needs_clarification"):
             self.turn_draft_customer = d["customer"]
         if nxt.get("status") == "draft_ready" and nxt.get("draft_id"):
+            self.last_draft_id = nxt["draft_id"]
             self.readback[nxt["draft_id"]] = {"nums": [_num(nxt.get("total")), _num(nxt.get("balance_after"))],
                                               "at": 0.0}
             say = ("say the saved entry in a few words, then read back this next draft (customer, total, "
@@ -484,6 +494,7 @@ class LiveBridge:
                 self.last_user_wall = time.time()
                 self.turn_draft_customer = ""
                 self.tools_since_user = 0
+                self.committed_since_user = False
                 self.said_since_user = []
                 self.waiting_since = now
                 self.last_user_said = self.user_buf
@@ -518,6 +529,18 @@ class LiveBridge:
                 if self.turn_mode != "mute":
                     self._note_readback(self.turn_text)
                 unsafe = guardrails.classify(self.turn_text) == "severe"
+                if self.turn_mode in ("live", "hold") and not unsafe and self.false_save_claim(self.turn_text):
+                    # "darj ho gaya" while the latest draft is unsaved: the shopkeeper would believe a missing entry.
+                    self.turn_mode, self.held_audio, self.held_text = "mute", [], []
+                    self.agent_buf = ""
+                    await self.conn.json({"type": "interrupted"})
+                    khata.log_action("guardrail", "false_save_claim_blocked", {"draft_id": self.last_draft_id},
+                                     "muted", "agent said the entry was saved before commit_entry succeeded; audio cut",
+                                     None)
+                    await self.send_text(f"[SYSTEM EVENT] Your last reply was cut: draft {self.last_draft_id} is NOT "
+                                         f"saved, commit_entry has not succeeded. If the person clearly said yes after "
+                                         f"you read this draft back, call commit_entry now; otherwise read the draft "
+                                         f"back (total, naya balance hoga) and ask 'likh doon?'. Do not say it is written.")
                 if self.turn_mode in ("live", "hold") and (unsafe or guardrails.leaks_internal(self.turn_text)):
                     # Abuse (e.g. echoing the person) or the model's reasoning read aloud: cut audio, drop the turn.
                     self.turn_mode, self.held_audio, self.held_text = "mute", [], []
@@ -565,12 +588,16 @@ class LiveBridge:
                     khata.log_action("agent", fc.name, args, "blocked", _summary(blocked), 0.0)
                 else:
                     result, ms = run_tool(fc.name, args)
+                    if fc.name == "commit_entry" and result.get("status") in ("committed", "already_committed"):
+                        self.committed_since_user = True
+                        self.committed_ids.add(str(args.get("draft_id", "")))
                     if fc.name == "commit_entry" and result.get("status") == "committed":
                         result = self.resume_deferred(result)
                 if fc.name == "prepare_entry" and result.get("status") in ("draft_ready", "needs_clarification"):
                     cust = str(args.get("customer") or args.get("customer_id") or "").strip().lower()
                     self.deferred = [d for d in self.deferred if d["customer"] != cust]
                 if fc.name == "prepare_entry" and result.get("status") == "draft_ready" and result.get("draft_id"):
+                    self.last_draft_id = result["draft_id"]
                     self.readback[result["draft_id"]] = {
                         "nums": [_num(result.get("total")), _num(result.get("balance_after"))], "at": 0.0}
                 if fc.name == "prepare_entry" and result.get("status") in ("draft_ready", "needs_clarification"):

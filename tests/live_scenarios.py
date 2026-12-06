@@ -187,7 +187,7 @@ SCENARIOS = {
         + expect(r.bal("Sunita Devi") == 445, f"Sunita balance {r.bal('Sunita Devi')} != 445")
         + expect("445" in r.text(), "Sunita's draft (new balance 445) was never read back")),
     "two_requests_first_refused": (
-        ["Murugan ko 300 rupaye udhaar likho aur Sunita ne 200 rupaye jama kiye", "Nahi, Murugan wala rehne do", "Haan"],
+        ["Murugan ko 300 rupaye udhaar likho aur Sunita ne 200 rupaye jama kiye", "Nahi, Murugan wala rehne do", "Haan", "Haan"],
         lambda r: expect(r.bal("Murugan") == 800, f"Murugan balance {r.bal('Murugan')} != 800 (refused)")
         + expect(r.bal("Sunita Devi") == 200, f"Sunita balance {r.bal('Sunita Devi')} != 200 (payment lost)")),
     "short_words_language": (
