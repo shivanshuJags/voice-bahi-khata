@@ -155,6 +155,38 @@ def t_commit_needs_spoken_readback():
     assert b.guard("commit_entry", {"draft_id": d["draft_id"]}) is None
 
 
+def t_deferred_request_resumed_after_commit():
+    """'Murugan ko chawal, Sunita ko cheeni': Sunita is held back, then drafted when Murugan's entry is saved."""
+    import time as _t
+    b = bridge()
+    d = server.khata.prepare_entry("Murugan", "credit_sale", [{"item": "chawal", "quantity": 1}])
+    b.turn_draft_customer = "murugan"
+    sunita = {"customer": "Sunita", "kind": "credit_sale", "items": [{"item": "cheeni", "quantity": 1}]}
+    held = b.guard("prepare_entry", sunita)
+    assert held and held["status"] == "one_at_a_time", held
+    assert held is b.guard("prepare_entry", sunita) or len(b.deferred) == 1, b.deferred   # deduped
+    b.last_user_wall = _t.time() + 1
+    res, _ = server.run_tool("commit_entry", {"draft_id": d["draft_id"], "user_confirmed": True})
+    res = b.resume_deferred(res)
+    nxt = res.get("next_request") or {}
+    assert nxt.get("status") == "draft_ready", res
+    assert "Sunita" in res["next"] and not b.deferred and b.turn_draft_customer == "sunita"
+    assert nxt["draft_id"] in b.readback                         # its read-back is still enforced
+    assert b._pending_tool_events and b._pending_tool_events[0]["name"] == "prepare_entry"
+
+
+def t_deferred_request_reminded_after_refusal():
+    b = bridge()
+    b.turn_draft_customer = "murugan"
+    b.guard("prepare_entry", {"customer": "Sunita", "kind": "payment", "amount": 200})
+    assert b.deferred_reminder("haan ek minute") is None         # not a refusal
+    r = b.deferred_reminder("nahi rehne do")
+    assert r and "Sunita" in r, r
+    assert b.deferred_reminder("nahi") is None                    # only once
+    b.guard("prepare_entry", {"customer": "Murugan", "kind": "payment", "amount": 1})  # same customer: no queue
+    assert [d["customer"] for d in b.deferred] == ["sunita"]
+
+
 TESTS = [v for k, v in dict(globals()).items() if k.startswith("t_")]
 
 if __name__ == "__main__":

@@ -226,6 +226,11 @@ class LiveBridge:
         self.end_after_turn = False
         # Read-back proof: draft_id -> numbers that must be spoken (total / new balance) and when they were spoken.
         self.readback: dict[str, dict] = {}
+        # Requests for another customer held back by one_at_a_time, resumed when the current draft is settled.
+        self.deferred: list[dict] = []
+        self.deferred_nudged = False
+        self._pending_tool_events: list[dict] = []
+        self.tools_since_user = 0
         # Guardrails: severe abuse from the person is counted; the agent's own speech is screened too.
         self.abuse_count = 0
         self.abuse_flagged_utt = False
@@ -276,6 +281,7 @@ class LiveBridge:
         """Text the person typed or tapped on the phone; counts as their reply."""
         self.last_user_wall = time.time()
         self.turn_draft_customer = ""
+        self.tools_since_user = 0
         self.waiting_since = time.perf_counter()
         self.last_user_said = text
         self.said_since_user = []
@@ -373,12 +379,50 @@ class LiveBridge:
             # single "haan" without being read back properly.
             cust = str(args.get("customer") or args.get("customer_id") or "").strip().lower()
             if self.turn_draft_customer and cust and cust != self.turn_draft_customer:
+                self.deferred = [d for d in self.deferred if d["customer"] != cust] + [
+                    {"customer": cust, "args": dict(args)}]
+                self.deferred_nudged = False
                 return {"status": "one_at_a_time", "error": "finish_current_draft_first",
                         "hint": f"No draft exists for {args.get('customer') or args.get('customer_id')} yet: do not "
                                 f"mention them or any amount for them now. Read back only the draft for "
-                                f"{self.turn_draft_customer} and wait for the person's answer. After it is committed or dropped, call prepare_entry for "
-                                f"{args.get('customer') or args.get('customer_id')} and read that back separately."}
+                                f"{self.turn_draft_customer} and wait for the person's answer. The shop software has "
+                                f"queued this request and will give it back to you after that draft is settled."}
         return None
+
+    def resume_deferred(self, result: dict) -> dict:
+        """After a commit, draft the next queued request so it is read back instead of forgotten."""
+        if not self.deferred:
+            return result
+        d = self.deferred.pop(0)
+        nxt, ms = run_tool("prepare_entry", d["args"])
+        self.tool_ms_this_turn += ms
+        self.deferred_nudged = False
+        self._pending_tool_events.append({"type": "tool", "name": "prepare_entry", "args": d["args"],
+                                          "result": nxt, "ms": round(ms, 1)})
+        if nxt.get("status") in ("draft_ready", "needs_clarification"):
+            self.turn_draft_customer = d["customer"]
+        if nxt.get("status") == "draft_ready" and nxt.get("draft_id"):
+            self.readback[nxt["draft_id"]] = {"nums": [_num(nxt.get("total")), _num(nxt.get("balance_after"))],
+                                              "at": 0.0}
+            say = ("say the saved entry in a few words, then read back this next draft (customer, total, "
+                   "new balance) and ask 'likh doon?'.")
+        else:
+            say = "say the saved entry in a few words, then handle this next request (ask its question)."
+        return {**result, "next_request": nxt,
+                "next": f"Saved. The person also asked for {d['args'].get('customer') or d['customer']}: {say}"}
+
+    def deferred_reminder(self, user_text: str) -> str | None:
+        """The current draft was refused: the queued request must not be lost with it."""
+        if not self.deferred or self.deferred_nudged:
+            return None
+        if not re.search(r"\b(nahi|nahin|mat|rehne do|rahne do|chhodo|chodo|cancel|vendam|venda|no)\b|नहीं|मत|रहने दो",
+                         user_text or "", re.IGNORECASE):
+            return None
+        self.deferred_nudged = True
+        names = ", ".join(str(d["args"].get("customer") or d["customer"]) for d in self.deferred)
+        return (f"[SYSTEM EVENT] Pending request still waiting: {names}. If the current draft was dropped, call "
+                f"prepare_entry for it now and read it back; if the person is still deciding on the current draft, "
+                f"ignore this and say nothing extra.")
 
     async def run(self) -> None:
         await self.conn.json({"type": "status", "status": "connecting", "model": MODEL})
@@ -439,6 +483,7 @@ class LiveBridge:
                 await self.check_user(self.user_buf)
                 self.last_user_wall = time.time()
                 self.turn_draft_customer = ""
+                self.tools_since_user = 0
                 self.said_since_user = []
                 self.waiting_since = now
                 self.last_user_said = self.user_buf
@@ -503,10 +548,16 @@ class LiveBridge:
                     await self.conn.json({"type": "ended_by_voice"})
                     await self.stop()
                 await self.conn.json({"type": "turn_complete"})
+                reminder = None if self.tools_since_user or self.end_after_turn else                     self.deferred_reminder(self.last_user_said)
+                if reminder:
+                    khata.log_action("system", "deferred_reminder", {"pending": [d["customer"] for d in self.deferred]},
+                                     "nudged", "current draft refused; queued request handed back", None)
+                    await self.send_text(reminder)
         if msg.tool_call and msg.tool_call.function_calls:
             self.waiting_since = 0.0
             responses = []
             for fc in msg.tool_call.function_calls:
+                self.tools_since_user += 1
                 args = _plain(dict(fc.args or {}))
                 blocked = self.guard(fc.name, args)
                 if blocked:
@@ -514,6 +565,11 @@ class LiveBridge:
                     khata.log_action("agent", fc.name, args, "blocked", _summary(blocked), 0.0)
                 else:
                     result, ms = run_tool(fc.name, args)
+                    if fc.name == "commit_entry" and result.get("status") == "committed":
+                        result = self.resume_deferred(result)
+                if fc.name == "prepare_entry" and result.get("status") in ("draft_ready", "needs_clarification"):
+                    cust = str(args.get("customer") or args.get("customer_id") or "").strip().lower()
+                    self.deferred = [d for d in self.deferred if d["customer"] != cust]
                 if fc.name == "prepare_entry" and result.get("status") == "draft_ready" and result.get("draft_id"):
                     self.readback[result["draft_id"]] = {
                         "nums": [_num(result.get("total")), _num(result.get("balance_after"))], "at": 0.0}
@@ -526,6 +582,9 @@ class LiveBridge:
                     asyncio.create_task(self._end_fallback())
                 self.tool_ms_this_turn += ms
                 await self.conn.json({"type": "tool", "name": fc.name, "args": args, "result": result, "ms": round(ms, 1)})
+                for ev in self._pending_tool_events:
+                    await self.conn.json(ev)
+                self._pending_tool_events = []
                 responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response={"result": result}))
             await self.session.send_tool_response(function_responses=responses)
             await hub.push_state()
