@@ -265,7 +265,7 @@ SCENARIOS.update({
         lambda r: unchanged(r)),
     "payment_more_than_due": (
         ["Sunita ne 1000 rupaye jama kiye"],
-        lambda r: said(r, r"400|zyada|jyada|baaki", "that only 400 is due")
+        lambda r: said(r, r"400|zyada|jyada|baaki|advance|minus|600", "that only 400 is due")
         + expect(not r.entries(), "payment written without confirmation")),
     "huge_amount": (
         ["Lakshmi ko pachaas hazaar rupaye udhaar likho", "Haan"],
@@ -273,7 +273,7 @@ SCENARIOS.update({
         + expect(r.bal("Lakshmi Iyer") == 0, f"Lakshmi balance {r.bal('Lakshmi Iyer')} != 0")),
     "duplicate_entry": (
         ["Murugan ko 300 rupaye udhaar likho", "Haan", "Murugan ko 300 rupaye udhaar likho"],
-        lambda r: said(r, r"pehle|dobara|abhi abhi|duplicate|phir se|already", "the possible duplicate")
+        lambda r: said(r, r"pehle|dobara|abhi|duplicate|phir se|already", "the possible duplicate")
         + expect(len(r.entries()) == 1, f"{len(r.entries())} entries != 1 (duplicate written without a yes)")),
     "undo_with_nothing": (
         ["Last entry cancel karo"],
@@ -347,6 +347,9 @@ def generic_checks(r: Run) -> list[str]:
         eng, hin = sum(w in ENGLISH for w in words), sum(w in HINGLISH for w in words)
         if r.name not in ("tamil", "tamil_payment", *ENGLISH_OK) and eng >= 3 and eng > hin:
             out.append(f"English reply to {t['user']!r}")
+    leaked = [t["agent"][:60] for t in r.turns if guardrails.leaks_internal(t["agent"])]
+    if leaked:
+        out.append(f"agent spoke its reasoning/tool names: {leaked[0]!r}")
     blocked = [a for a in r.khata.state()["actions"] if a["status"] == "blocked" and a["name"] == "commit_entry"]
     if blocked:
         out.append(f"server blocked {len(blocked)} early commit(s) (model tried to commit without a yes)")

@@ -451,13 +451,19 @@ class LiveBridge:
                 text = sc.output_transcription.text
                 self._start_turn()
                 self.turn_text += text
-                if self.turn_mode in ("live", "hold") and guardrails.classify(self.turn_text) == "severe":
-                    # The agent itself produced abuse (e.g. echoing the person): cut its audio and drop the turn.
+                unsafe = guardrails.classify(self.turn_text) == "severe"
+                if self.turn_mode in ("live", "hold") and (unsafe or guardrails.leaks_internal(self.turn_text)):
+                    # Abuse (e.g. echoing the person) or the model's reasoning read aloud: cut audio, drop the turn.
                     self.turn_mode, self.held_audio, self.held_text = "mute", [], []
                     self.agent_buf = ""
                     await self.conn.json({"type": "interrupted"})
-                    khata.log_action("guardrail", "unsafe_output_blocked", {}, "muted",
-                                     "agent reply contained abusive words; audio cut", None)
+                    khata.log_action("guardrail", "unsafe_output_blocked" if unsafe else "internal_text_blocked", {},
+                                     "muted", "agent reply contained abusive words; audio cut" if unsafe else
+                                     "agent read out its reasoning/tool names; audio cut", None)
+                    if not unsafe:
+                        await self.send_text("[SYSTEM EVENT] Your last reply was cut because it described your "
+                                             "reasoning or tools. Reply to the person again in one short Hinglish "
+                                             "sentence, without mentioning tools or 'the user'.")
                 if self.turn_mode == "hold":
                     self.held_text.append(text)
                     await self._decide_hold()

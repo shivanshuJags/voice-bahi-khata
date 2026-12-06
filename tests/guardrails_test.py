@@ -131,6 +131,16 @@ def t_agent_abuse_is_muted():
     asyncio.run(go())
 
 
+def t_internal_leak():
+    leak = ["The user confirmed creating a new account", "I need to call create_customer first",
+            "Calling prepare_entry with draft_id D101", "As per the system instruction I should ask",
+            "Tell them the owner will look into it, and nothing has been recorded."]
+    ok = ["Murugan ke khate mein 300 rupaye, likh doon?", "Ankur ka khata khol diya", "Entry E1001 darj ho gayi",
+          "Kaunsa tel, sarson ya refined?", "Owner ko bhej diya hai, intezaar kar raha hoon", "user"]
+    bad = [t for t in leak if not guardrails.leaks_internal(t)] + [t for t in ok if guardrails.leaks_internal(t)]
+    assert not bad, bad
+
+
 TESTS = [v for k, v in dict(globals()).items() if k.startswith("t_")]
 
 if __name__ == "__main__":

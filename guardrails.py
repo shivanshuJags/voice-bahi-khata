@@ -65,3 +65,18 @@ def classify(text: str) -> str | None:
     if _MILD_RE.search(t):
         return "mild"
     return None
+
+
+# The model's own reasoning or tool plumbing read aloud ("The user confirmed... I need to call create_customer").
+# Never valid speech for a shop assistant: tool names, or English talk about "the user", tools or instructions.
+_INTERNAL = re.compile(
+    r"\b(create_customer|prepare_entry|commit_entry|request_owner_approval|undo_entry|list_khatas|"
+    r"get_customer_account|check_stock|escalate_to_owner|end_session|find_customer|draft_id|user_confirmed)\b"
+    r"|\bthe user\b|\bsystem (prompt|event|instruction)|\b(i|we) (need|should|must|will) (to )?(call|ask|use|check)\b"
+    r"|\bthe tool\b|\bfunction call|\btell (them|the person|the shopkeeper)\b|\bthe person\b"
+    r"|\bnothing (has been|was) (recorded|written|saved)\b", re.IGNORECASE)
+
+
+def leaks_internal(text: str) -> bool:
+    """True when agent speech exposes reasoning or tool internals instead of talking to the shopkeeper."""
+    return bool(_INTERNAL.search(text or ""))
